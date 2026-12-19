@@ -257,6 +257,16 @@ class WardrobeStore extends ChangeNotifier {
       } catch (_) {}
     }
 
+    // A wardrobe from 1.0 lost to the update — loaded from the backup that
+    // still has it instead (see _lostLegacyWardrobe).
+    File? recoveredFrom;
+    if (data != null && file != null) {
+      if (await _lostLegacyWardrobe(data, file) case final lost?) {
+        data = lost.data;
+        recoveredFrom = lost.backup;
+      }
+    }
+
     var migrated = false;
     var fixed = false;
     if (data == null) {
@@ -267,7 +277,7 @@ class WardrobeStore extends ChangeNotifier {
       _activate(w.id);
     } else {
       migrated = data['kinds'] == null;
-      if (migrated && file != null) await _backUpBeforeKinds(file);
+      if (migrated && file != null && recoveredFrom == null) await _backUpBeforeKinds(file);
       // Outfits from collections, or saved before the canvas, are converted
       // as they're parsed (see SavedOutfit.legacyLayout); written back below.
       fixed = _outfitsNeedMigrating(data);
@@ -289,6 +299,71 @@ class WardrobeStore extends ChangeNotifier {
     // Write the migrated/fixed data right away, so it isn't redone (with
     // fresh type ids) on every launch until something else happens to save.
     if (migrated || fixed || firstUse) await _persist();
+    if (recoveredFrom != null && file != null) {
+      // Used up once the recovered wardrobe is safely on disk (saves fail
+      // silently — then it's tried again next launch): kept, but under a
+      // name that won't be recovered from again (a wardrobe emptied on
+      // purpose later must stay empty).
+      try {
+        final written = jsonDecode(await file.readAsString());
+        if (written is Map<String, dynamic> && !_holdsNothing(written)) {
+          await recoveredFrom.rename(p.join(recoveredFrom.parent.path, _recoveredBackupName));
+        }
+      } catch (_) {}
+    }
+  }
+
+  /// Whether the state file [data] (in the format with wardrobes) has no
+  /// items, outfits or diary entries in any wardrobe.
+  static bool _holdsNothing(Map<String, dynamic> data) {
+    final wardrobes = data['wardrobes'];
+    if (wardrobes is! List) return false;
+    for (final w in wardrobes) {
+      if (w is! Map) return false;
+      for (final key in const ['items', 'outfits', 'diary']) {
+        if (w[key] case final List<dynamic> list when list.isNotEmpty) return false;
+      }
+    }
+    return true;
+  }
+
+  /// The pre-kinds backup once [_lostLegacyWardrobe] has recovered from it.
+  static const _recoveredBackupName = 'satnik_v1.pre-kinds.recovered.json';
+
+  /// Whether [data] is a state file from before multiple wardrobes (1.0):
+  /// the one wardrobe's items, collections and folders sit at its top level.
+  static bool _isLegacySingleWardrobe(Map<String, dynamic> data) =>
+      data['wardrobes'] is! List && (data['items'] is List || data['saved'] is Map);
+
+  /// Keys of a state file that hold what's in the wardrobes (and refers to
+  /// it) rather than settings.
+  static const _contentKeys = {'version', 'kinds', 'canvas', 'wardrobes', 'activeWardrobeId'};
+
+  /// Builds 9 to 11 lost the migration of [_isLegacySingleWardrobe] data:
+  /// such a wardrobe was loaded as empty, and that was saved over it. The
+  /// original is still in the pre-kinds backup (made just before). When the
+  /// state file [current] holds nothing at all and that backup is such a
+  /// file with items, this is what to load instead: the backup, with
+  /// [current]'s settings. Null otherwise.
+  Future<({Map<String, dynamic> data, File backup})?> _lostLegacyWardrobe(Map<String, dynamic> current, File stateFile) async {
+    if (current['kinds'] == null || !_holdsNothing(current)) return null;
+    try {
+      final backup = File(p.join(stateFile.parent.path, _preKindsBackupName));
+      if (!await backup.exists()) return null;
+      final old = jsonDecode(await backup.readAsString());
+      if (old is! Map<String, dynamic> || !_isLegacySingleWardrobe(old)) return null;
+      if (old['items'] case final List<dynamic> items when items.isNotEmpty) {
+        return (
+          data: {
+            ...old,
+            for (final e in current.entries)
+              if (!_contentKeys.contains(e.key)) e.key: e.value,
+          },
+          backup: backup,
+        );
+      }
+    } catch (_) {}
+    return null;
   }
 
   /// Whether saved outfits still need converting: kept in named
@@ -342,11 +417,17 @@ class WardrobeStore extends ChangeNotifier {
       docsPath = (await getApplicationDocumentsDirectory()).path;
     } catch (_) {}
 
-    final rawWardrobes = [
-      if (data['wardrobes'] case final List<dynamic> list)
-        for (final e in list)
-          if (e is Map<String, dynamic>) e,
-    ];
+    final rawWardrobes = <Map<String, dynamic>>[];
+    if (data['wardrobes'] case final List<dynamic> list) {
+      rawWardrobes.addAll(list.whereType<Map<String, dynamic>>());
+    } else if (_isLegacySingleWardrobe(data)) {
+      // From before multiple wardrobes: everything at the top level becomes
+      // the first (and only) one — default name, fresh id.
+      rawWardrobes.add({
+        for (final key in const ['items', 'cols', 'saved', 'knownFolders'])
+          if (data.containsKey(key)) key: data[key],
+      });
+    }
 
     final rawKinds = data['kinds'];
     if (rawKinds is List) {
@@ -1680,9 +1761,12 @@ class WardrobeStore extends ChangeNotifier {
 
   static const _imagesDir = 'satnik_images';
 
-  /// Everything — the state and every photo an item uses — as one zip in
-  /// the temp folder, ready to share. Inside: `satnik_v1.json` and
-  /// `satnik_images/…`, laid out as in the app's own folder.
+  /// Everything in the app's storage as one zip in the temp folder, ready
+  /// to share: the state as it is now (`satnik_v1.json`) and every file
+  /// beside it, laid out as in the app's own folder — all of
+  /// `satnik_images/…` (photos no item uses too) and the migration backups.
+  /// [importArchive] only takes the state and the photos; the rest is there
+  /// so that data lost to a bug can still be looked into.
   Future<File> exportArchive() async {
     final tmp = await getTemporaryDirectory();
     final now = DateTime.now();
@@ -1693,9 +1777,14 @@ class WardrobeStore extends ChangeNotifier {
     final encoder = ZipFileEncoder()..create(zip.path);
     try {
       await encoder.addFile(state, _fileName);
-      for (final path in {for (final it in _allItems) ?it.imagePath}) {
-        final photo = File(path);
-        if (await photo.exists()) await encoder.addFile(photo, '$_imagesDir/${p.basename(path)}');
+      final dir = await dataDirectory();
+      await for (final f in dir.list(recursive: true, followLinks: false)) {
+        if (f is! File) continue;
+        final parts = p.split(p.relative(f.path, from: dir.path));
+        // The state was just written as it is now; half-written temp files
+        // (a save or an import in progress) aren't data.
+        if (parts.join('/') == _fileName || parts.any((s) => s.endsWith('.tmp'))) continue;
+        await encoder.addFile(f, p.posix.joinAll(parts));
       }
     } finally {
       await encoder.close();
